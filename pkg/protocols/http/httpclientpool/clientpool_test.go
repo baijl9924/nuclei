@@ -1,9 +1,30 @@
 package httpclientpool
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/protocolstate"
+	"github.com/projectdiscovery/nuclei/v3/pkg/types"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNormalizeHost(t *testing.T) {
@@ -288,4 +309,255 @@ func TestMaxRedirects(t *testing.T) {
 	if err := checkFn3(req, via4); err != nil {
 		t.Errorf("should allow within default maxRedirects (10) with 9 via requests, got: %v", err)
 	}
+}
+
+func startTestSOCKS5(t *testing.T, hostMap map[string]string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleTestSOCKS5(c, hostMap)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func handleTestSOCKS5(client net.Conn, hostMap map[string]string) {
+	defer func() { _ = client.Close() }()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(client, hdr); err != nil || hdr[0] != 5 {
+		return
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(client, methods); err != nil {
+		return
+	}
+	if _, err := client.Write([]byte{5, 0}); err != nil {
+		return
+	}
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(client, req); err != nil || req[0] != 5 || req[1] != 1 {
+		return
+	}
+	var host string
+	switch req[3] {
+	case 1:
+		ip := make([]byte, 4)
+		if _, err := io.ReadFull(client, ip); err != nil {
+			return
+		}
+		host = net.IP(ip).String()
+	case 3:
+		l := make([]byte, 1)
+		if _, err := io.ReadFull(client, l); err != nil {
+			return
+		}
+		domain := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(client, domain); err != nil {
+			return
+		}
+		host = string(domain)
+	default:
+		return
+	}
+	portBuf := make([]byte, 2)
+	if _, err := io.ReadFull(client, portBuf); err != nil {
+		return
+	}
+	port := binary.BigEndian.Uint16(portBuf)
+	if mapped, ok := hostMap[host]; ok {
+		host = mapped
+	}
+
+	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))), 5*time.Second)
+	if err != nil {
+		_, _ = client.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer func() { _ = upstream.Close() }()
+	reply := []byte{5, 0, 0, 1, 127, 0, 0, 1, portBuf[0], portBuf[1]}
+	if _, err := client.Write(reply); err != nil {
+		return
+	}
+	_ = client.SetDeadline(time.Time{})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	pipe := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}
+	go pipe(upstream, client)
+	go pipe(client, upstream)
+	wg.Wait()
+}
+
+func startTestSNIHTTPSServer(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	require.NoError(t, err)
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+func TestSocks5DialTLSContextSNIIsolationAndRace(t *testing.T) {
+	echoSNI := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sni := ""
+		if r.TLS != nil {
+			sni = r.TLS.ServerName
+		}
+		_, _ = w.Write([]byte(sni))
+	})
+
+	addrB := startTestSNIHTTPSServer(t, echoSNI)
+	_, portB, err := net.SplitHostPort(addrB)
+	require.NoError(t, err)
+
+	var serverASNIs sync.Map
+	addrA := startTestSNIHTTPSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			serverASNIs.Store(r.URL.Path, r.TLS.ServerName)
+		}
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "https://host-b.test:"+portB+"/final", http.StatusFound)
+			return
+		}
+		echoSNI(w, r)
+	}))
+	_, portA, err := net.SplitHostPort(addrA)
+	require.NoError(t, err)
+
+	socksAddr := startTestSOCKS5(t, map[string]string{
+		"host-a.test": "127.0.0.1",
+		"host-b.test": "127.0.0.1",
+	})
+
+	newSocksClient := func(t *testing.T, sni string) *retryablehttp.Client {
+		t.Helper()
+		opts := types.DefaultOptions()
+		opts.SetExecutionID(t.Name())
+		opts.AliveSocksProxy = "socks5://" + socksAddr
+		opts.SNI = sni
+		opts.Retries = 0
+		require.NoError(t, protocolstate.Init(opts))
+		t.Cleanup(func() { protocolstate.Close(opts.ExecutionId) })
+		c, err := Get(opts, &Configuration{RedirectFlow: FollowAllRedirect, MaxRedirects: 2}, "")
+		require.NoError(t, err)
+		return c
+	}
+
+	doGET := func(t *testing.T, c *retryablehttp.Client, ctx context.Context, rawURL string) string {
+		t.Helper()
+		req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		require.NoError(t, err)
+		resp, err := c.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(body)
+	}
+
+	t.Run("cross-host redirect sends target host SNI", func(t *testing.T) {
+		opts := types.DefaultOptions()
+		opts.SetExecutionID(t.Name())
+		opts.AliveSocksProxy = "socks5://" + socksAddr
+		opts.Retries = 0
+		require.NoError(t, protocolstate.Init(opts))
+		t.Cleanup(func() { protocolstate.Close(opts.ExecutionId) })
+		c, err := Get(opts, &Configuration{RedirectFlow: FollowAllRedirect, MaxRedirects: 2}, "host-a.test")
+		require.NoError(t, err)
+
+		got := doGET(t, c, context.Background(), "https://host-a.test:"+portA+"/redirect")
+		gotA, ok := serverASNIs.Load("/redirect")
+		require.True(t, ok)
+		require.Equal(t, "host-a.test", gotA)
+		require.Equal(t, "host-b.test", got)
+	})
+
+	t.Run("honors fastdialer.SniName without mutating shared config", func(t *testing.T) {
+		c := newSocksClient(t, "")
+		ctx := context.WithValue(context.Background(), fastdialer.SniName, "override.sni.test")
+		require.Equal(t, "override.sni.test", doGET(t, c, ctx, "https://host-b.test:"+portB+"/override"))
+		require.Equal(t, "host-a.test", doGET(t, c, context.Background(), "https://host-a.test:"+portA+"/after"))
+	})
+
+	t.Run("preserves configured CLI SNI and allows context override", func(t *testing.T) {
+		c := newSocksClient(t, "global.sni.test")
+		require.Equal(t, "global.sni.test", doGET(t, c, context.Background(), "https://host-b.test:"+portB+"/cli"))
+		c.HTTPClient.CloseIdleConnections()
+		ctx := context.WithValue(context.Background(), fastdialer.SniName, "ctx.sni.test")
+		require.Equal(t, "ctx.sni.test", doGET(t, c, ctx, "https://host-b.test:"+portB+"/ctx"))
+		require.Equal(t, "global.sni.test", doGET(t, c, context.Background(), "https://host-a.test:"+portA+"/cli2"))
+	})
+
+	t.Run("concurrent dials do not race on tlsConfig.ServerName", func(t *testing.T) {
+		c := newSocksClient(t, "")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				if idx%2 == 0 {
+					assert.Equal(t, "host-a.test", doGET(t, c, context.Background(), "https://host-a.test:"+portA+"/c"))
+				} else {
+					assert.Equal(t, "host-b.test", doGET(t, c, context.Background(), "https://host-b.test:"+portB+"/c"))
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+	})
+}
+
+func TestDialSOCKS5TLSClosesConnOnSplitHostPortError(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	baseCfg := &tls.Config{InsecureSkipVerify: true}
+	_, err := dialSOCKS5TLS(
+		context.Background(),
+		func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+		baseCfg,
+		"tcp",
+		"missing-port",
+	)
+	require.Error(t, err)
+	require.Empty(t, baseCfg.ServerName)
+
+	// Writing to the closed pipe peer must fail with io.ErrClosedPipe.
+	_, writeErr := serverConn.Write([]byte("ping"))
+	require.ErrorIs(t, writeErr, io.ErrClosedPipe)
 }

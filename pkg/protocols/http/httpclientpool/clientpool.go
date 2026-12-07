@@ -19,6 +19,7 @@ import (
 	"golang.org/x/net/proxy"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"github.com/projectdiscovery/fastdialer/fastdialer/ja3/impersonate"
 	"github.com/projectdiscovery/nuclei/v3/pkg/authprovider/authx"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols"
@@ -502,20 +503,7 @@ func wrappedGet(options *types.Options, configuration *Configuration, host strin
 
 			transport.DialContext = dc.DialContext
 			transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// upgrade proxy connection to tls
-				conn, err := dc.DialContext(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				if tlsConfig.ServerName == "" {
-					// addr should be in form of host:port already set from canonicalAddr
-					host, _, err := net.SplitHostPort(addr)
-					if err != nil {
-						return nil, err
-					}
-					tlsConfig.ServerName = host
-				}
-				return tls.Client(conn, tlsConfig), nil
+				return dialSOCKS5TLS(ctx, dc.DialContext, tlsConfig, network, addr)
 			}
 		}
 
@@ -805,6 +793,33 @@ func RecordHTTPToHTTPSPortMismatch(options *types.Options, hostname string) {
 	}
 
 	tracker.RecordHTTPToHTTPSPort(hostname)
+}
+
+// dialSOCKS5TLS upgrades a SOCKS5-proxied connection to TLS using a per-dial
+// clone of baseTLSConfig so concurrent or redirected dials never mutate or
+// share ServerName across hosts.
+func dialSOCKS5TLS(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), baseTLSConfig *tls.Config, network, addr string) (net.Conn, error) {
+	conn, err := dial(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+
+	dialTLSConfig := baseTLSConfig.Clone()
+	if dialTLSConfig == nil {
+		dialTLSConfig = &tls.Config{}
+	}
+	if sni, ok := ctx.Value(fastdialer.SniName).(string); ok && sni != "" {
+		dialTLSConfig.ServerName = sni
+	} else if dialTLSConfig.ServerName == "" {
+		// addr should be in form of host:port already set from canonicalAddr
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		dialTLSConfig.ServerName = host
+	}
+	return tls.Client(conn, dialTLSConfig), nil
 }
 
 // NewTLSConfig returns the TLS configuration HTTP requests to scan targets use,
