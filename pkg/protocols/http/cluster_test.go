@@ -3,8 +3,13 @@ package http
 import (
 	"testing"
 
+	"github.com/projectdiscovery/nuclei/v3/internal/tests/testutils"
 	"github.com/projectdiscovery/nuclei/v3/pkg/fuzz"
+	"github.com/projectdiscovery/nuclei/v3/pkg/fuzz/analyzers"
+	"github.com/projectdiscovery/nuclei/v3/pkg/model"
+	"github.com/projectdiscovery/nuclei/v3/pkg/model/types/severity"
 	"github.com/projectdiscovery/nuclei/v3/pkg/operators"
+	"github.com/projectdiscovery/nuclei/v3/pkg/operators/extractors"
 	"github.com/projectdiscovery/nuclei/v3/pkg/operators/matchers"
 	"github.com/stretchr/testify/require"
 )
@@ -91,6 +96,48 @@ func TestIsClusterable(t *testing.T) {
 			ProtocolRedirects: true,
 		}
 		require.True(t, req.IsClusterable())
+	})
+
+	nonClusterable := []struct {
+		name string
+		req  *Request
+	}{
+		{"signature prevents clustering", &Request{Path: []string{"{{BaseURL}}"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}, Signature: SignatureTypeHolder{Value: AWSSignature}}},
+		{"self-contained prevents clustering", &Request{Path: []string{"https://example.com"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}, SelfContained: true}},
+		{"analyzer prevents clustering", &Request{Path: []string{"{{BaseURL}}"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}, Analyzer: &analyzers.AnalyzerTemplate{Name: "time_delay"}}},
+		{"duration matcher prevents clustering", &Request{Path: []string{"{{BaseURL}}"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}, Operators: operators.Operators{Matchers: []*matchers.Matcher{{DSL: []string{"duration >= 5"}}}}}},
+		{"duration extractor prevents clustering", &Request{Path: []string{"{{BaseURL}}"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}, Operators: operators.Operators{Extractors: []*extractors.Extractor{{Part: "duration"}}}}},
+	}
+	for _, tc := range nonClusterable {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, tc.req.IsClusterable())
+		})
+	}
+
+	t.Run("compiled duration request is not clusterable while compiled plain request is", func(t *testing.T) {
+		opts := testutils.DefaultOptions.Copy()
+		testutils.Init(opts)
+		execOpts := testutils.NewMockExecuterOptions(opts, &testutils.TemplateInfo{
+			ID:   "compiled-duration",
+			Info: model.Info{SeverityHolder: severity.Holder{Severity: severity.Info}, Name: "test"},
+		})
+
+		plain := &Request{Path: []string{"{{BaseURL}}"}, Method: HTTPMethodTypeHolder{MethodType: HTTPGet}}
+		require.NoError(t, plain.Compile(execOpts))
+		require.True(t, plain.IsClusterable())
+
+		timed := &Request{
+			Path:   []string{"{{BaseURL}}"},
+			Method: HTTPMethodTypeHolder{MethodType: HTTPGet},
+			Operators: operators.Operators{Matchers: []*matchers.Matcher{{
+				Type: matchers.MatcherTypeHolder{MatcherType: matchers.DSLMatcher},
+				DSL:  []string{"duration >= 5"},
+			}}},
+		}
+		require.NoError(t, timed.Compile(execOpts))
+		require.True(t, timed.readsDuration)
+		require.False(t, timed.sharesResponse)
+		require.False(t, timed.IsClusterable())
 	})
 }
 
@@ -238,4 +285,57 @@ func TestIsClusterableWithReqCondition(t *testing.T) {
 		},
 	}
 	require.False(t, req.IsClusterable(), "request with req-condition matchers should not be clusterable")
+}
+
+func TestTmplClusterKeyDiffersOnRequestBehaviorFields(t *testing.T) {
+	base := func() *Request {
+		return &Request{
+			Path:   []string{"{{BaseURL}}"},
+			Method: HTTPMethodTypeHolder{MethodType: HTTPGet},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*Request)
+	}{
+		{name: "cookie-reuse", mutate: func(r *Request) { r.CookieReuse = true }},
+		{name: "disable-http-cache", mutate: func(r *Request) { r.DisableHTTPCache = true }},
+		{name: "skip-secret-file", mutate: func(r *Request) { r.SkipSecretFile = true }},
+		{name: "skip-variables-check", mutate: func(r *Request) { r.SkipVariablesCheck = true }},
+		{name: "disable-path-automerge", mutate: func(r *Request) { r.DisablePathAutomerge = true }},
+		{name: "max-size", mutate: func(r *Request) { r.MaxSize = 1024 }},
+		{name: "read-all", mutate: func(r *Request) { r.ForceReadAllBody = true }},
+		{name: "digest-username", mutate: func(r *Request) { r.DigestAuthUsername = "admin" }},
+		{name: "digest-password", mutate: func(r *Request) { r.DigestAuthPassword = "secret" }},
+		{name: "signature", mutate: func(r *Request) { r.Signature = SignatureTypeHolder{Value: AWSSignature} }},
+		{name: "self-contained", mutate: func(r *Request) { r.SelfContained = true }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := base()
+			b := base()
+			tt.mutate(b)
+			require.NotEqual(t, a.TmplClusterKey(), b.TmplClusterKey())
+		})
+	}
+}
+
+func TestTmplClusterKeyNoDelimiterCollisions(t *testing.T) {
+	get := HTTPMethodTypeHolder{MethodType: HTTPGet}
+	tests := []struct {
+		name string
+		a, b *Request
+	}{
+		{"path hyphen boundary", &Request{Path: []string{"{{BaseURL}}/a-b"}, Method: get}, &Request{Path: []string{"{{BaseURL}}/a", "b"}, Method: get}},
+		{"multi-path hyphen boundary", &Request{Path: []string{"{{BaseURL}}/a", "{{BaseURL}}/b-c"}, Method: get}, &Request{Path: []string{"{{BaseURL}}/a-{{BaseURL}}/b", "c"}, Method: get}},
+		{"digest auth boundary", &Request{Path: []string{"{{BaseURL}}"}, Method: get, DigestAuthUsername: "a:b", DigestAuthPassword: "c"}, &Request{Path: []string{"{{BaseURL}}"}, Method: get, DigestAuthUsername: "a", DigestAuthPassword: "b:c"}},
+		{"header delimiter boundary", &Request{Path: []string{"{{BaseURL}}"}, Method: get, Headers: map[string]string{"a:b": "c"}}, &Request{Path: []string{"{{BaseURL}}"}, Method: get, Headers: map[string]string{"a": "b:c"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotEqual(t, tt.a.TmplClusterKey(), tt.b.TmplClusterKey())
+		})
+	}
 }
