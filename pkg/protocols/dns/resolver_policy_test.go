@@ -135,3 +135,26 @@ func TestDNSResolverNameLookupStopsAtTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, time.Since(start), 4*time.Second, "the resolver lookup did not stop at the timeout")
 }
+
+func TestDNSResolverExcludedHostnameBlocked(t *testing.T) {
+	var hits atomic.Int32
+	useSystemResolver(t, startDNSServer(t, "sub.excluded-dns.test.", []string{"127.0.0.2"}, &hits))
+	options := testutils.DefaultOptions.Copy()
+	options.SetExecutionID(t.Name())
+	options.ExcludeTargets = []string{"excluded-dns.test"}
+	testutils.Init(options)
+	t.Cleanup(func() { testutils.Cleanup(options) })
+	executerOpts := testutils.NewMockExecuterOptions(options, &testutils.TemplateInfo{
+		ID:   "dns-resolver-eh-policy",
+		Info: model.Info{SeverityHolder: severity.Holder{Severity: severity.Info}, Name: "test"},
+	})
+	for _, resolver := range []string{"sub.excluded-dns.test:53", "excluded-dns.test.:53"} {
+		t.Run(resolver, func(t *testing.T) {
+			req := &Request{RequestType: DNSRequestTypeHolder{DNSRequestType: TXT}, Class: "INET", Retries: 1, Name: "{{FQDN}}", Resolvers: []string{resolver}}
+			err := req.Compile(executerOpts)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "blocked by network policy")
+			require.Zero(t, hits.Load())
+		})
+	}
+}

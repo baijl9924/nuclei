@@ -281,7 +281,11 @@ func (request *Request) getDnsClient(options *protocols.ExecutorOptions, metadat
 			}
 			// validate template-specified resolvers against the network policy.
 			if host := resolverHost(resolver); host != "" {
-				if !protocolstate.IsHostAllowed(options.Options.ExecutionId, host) {
+				if iputil.IsIP(host) || strings.HasPrefix(resolver, "doh:") || strings.HasPrefix(resolver, "dot:") {
+					if !protocolstate.IsHostAllowed(options.Options.ExecutionId, host) {
+						return nil, errors.Errorf("dns resolver %s is blocked by network policy", resolver)
+					}
+				} else if !protocolstate.IsHostnameAllowed(options.Options.ExecutionId, host) {
 					return nil, errors.Errorf("dns resolver %s is blocked by network policy", resolver)
 				}
 				pinned, err := pinResolverHost(options.Options.ExecutionId, resolver, host, resolverLookupTimeout(options))

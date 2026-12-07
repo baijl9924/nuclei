@@ -31,6 +31,11 @@ func TestExcludeTargetsMatchExactHost(t *testing.T) {
 	require.True(t, np.Validate("test.com.example.org"))
 	require.True(t, np.Validate("testXcom"))
 	require.True(t, np.Validate("sub.regex.example"))
+
+	for _, denied := range []string{"test.com", "test.com.", "sub.test.com", "regex.example", "xn--bcher-kva.example"} {
+		require.False(t, IsHostnameAllowed(opts.ExecutionId, denied), denied)
+		require.False(t, IsHostAllowed(opts.ExecutionId, denied), denied)
+	}
 }
 
 func TestMappedFormsDeniedByDialer(t *testing.T) {

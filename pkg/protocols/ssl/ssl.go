@@ -230,6 +230,9 @@ func (request *Request) GetID() string {
 
 // allowedAddress returns the first address of host that the network policy allows.
 func (request *Request) allowedAddress(host string) (string, error) {
+	if !protocolstate.IsHostnameAllowed(request.options.Options.ExecutionId, host) {
+		return "", protocolstate.ErrHostDenied.Msgf(host)
+	}
 	dnsData, err := request.dialer.GetDNSData(host)
 	if err != nil {
 		return "", err
@@ -313,6 +316,12 @@ func (request *Request) ExecuteWithResults(input *contextargs.Context, dynamicVa
 		hostIp = input.MetaInput.CustomIP
 	} else {
 		hostIp = host
+	}
+	if !iputil.IsIP(host) && !protocolstate.IsHostnameAllowed(request.options.Options.ExecutionId, host) {
+		err := protocolstate.ErrHostDenied.Msgf(host)
+		requestOptions.Output.Request(requestOptions.TemplateID, input.MetaInput.Input, request.Type().String(), err)
+		requestOptions.Progress.IncrementFailedRequestsBy(1)
+		return err
 	}
 	if !iputil.IsIP(hostIp) {
 		// The openssl scan mode runs the openssl binary, which resolves a host

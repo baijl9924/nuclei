@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/projectdiscovery/networkpolicy"
 	"github.com/projectdiscovery/nuclei/v3/pkg/types"
@@ -15,6 +18,7 @@ import (
 	stringsutil "github.com/projectdiscovery/utils/strings"
 	urlutil "github.com/projectdiscovery/utils/url"
 	"go.uber.org/multierr"
+	"golang.org/x/net/idna"
 )
 
 // initialize state of headless protocol
@@ -135,8 +139,95 @@ func CanonicalizeHost(host string) string {
 	return h
 }
 
-// IsHostAllowed checks if the host is allowed by network policy
+func isExcludedTarget(excludedTargets []string, rawTarget, host, canonHost, trimmedHost, asciiHost string) bool {
+	addr, addrErr := netip.ParseAddr(canonHost)
+	for _, excluded := range excludedTargets {
+		ex := CanonicalizeHost(strings.TrimSpace(excluded))
+		if ex == "" {
+			continue
+		}
+		if strings.EqualFold(canonHost, ex) || strings.EqualFold(host, ex) || strings.EqualFold(rawTarget, ex) {
+			return true
+		}
+		if addrErr == nil && strings.Contains(ex, "/") {
+			if p, err := netip.ParsePrefix(ex); err == nil && (p.Contains(addr.WithZone("")) || p.Contains(addr.WithZone("").Unmap())) {
+				return true
+			}
+			continue
+		}
+		if exTrimmed := strings.TrimSuffix(ex, "."); exTrimmed != "" {
+			exASCII, _ := idna.ToASCII(strings.ToLower(exTrimmed))
+			for _, want := range []string{exTrimmed, exASCII} {
+				if want != "" && (strings.EqualFold(trimmedHost, want) || (asciiHost != "" && strings.EqualFold(asciiHost, want))) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesAnyRule(rules map[string]*regexp.Regexp, candidates []string) bool {
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		for _, rule := range rules {
+			if rule.MatchString(c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isIPAllowed(np *networkpolicy.NetworkPolicy, excludedTargets []string, rawTarget, host, canonIP string, enforceAllowRules bool) bool {
+	if canonIP == "" || isExcludedTarget(excludedTargets, rawTarget, host, canonIP, canonIP, "") {
+		return false
+	}
+	ipCandidates := []string{canonIP}
+	if host != canonIP {
+		ipCandidates = append(ipCandidates, host)
+	}
+	if matchesAnyRule(np.DenyRules, ipCandidates) || !np.ValidateAddress(canonIP) {
+		return false
+	}
+	if enforceAllowRules && len(np.AllowRules) > 0 && (np.AllowRanger == nil || np.AllowRanger.Size() == 0) {
+		return matchesAnyRule(np.AllowRules, ipCandidates)
+	}
+	return true
+}
+
+func hostCandidates(canonHost, trimmedHost, asciiHost string) []string {
+	candidates := []string{canonHost}
+	if trimmedHost != canonHost {
+		candidates = append(candidates, trimmedHost)
+	}
+	if asciiHost != "" && asciiHost != canonHost && asciiHost != trimmedHost {
+		candidates = append(candidates, asciiHost)
+	}
+	return candidates
+}
+
+// IsHostnameAllowed checks whether the target's hostname (or IP literal) is
+// allowed by hostname exclusion and policy rules without resolving DNS.
+// Callers that resolve a hostname themselves and pin a specific allowed IP
+// should check this before DNS lookup and then check each resolved IP with
+// IsHostAllowed.
+func IsHostnameAllowed(executionId string, targetUrl string) bool {
+	return checkHostPolicy(executionId, targetUrl, false)
+}
+
+// IsHostAllowed checks if the host is allowed by network policy. For non-IP
+// hostnames (except localhost names evaluated directly against loopback), it
+// enforces hostname policy rules first, then resolves via the execution's
+// Fastdialer (or a 5s-bounded system lookup fallback) and requires every
+// resolved IP to satisfy the policy.
 func IsHostAllowed(executionId string, targetUrl string) bool {
+	return checkHostPolicy(executionId, targetUrl, true)
+}
+
+func checkHostPolicy(executionId, targetUrl string, resolveDNS bool) bool {
 	dialers, ok := dialers.Get(executionId)
 	if !ok || dialers == nil {
 		return true
@@ -144,6 +235,7 @@ func IsHostAllowed(executionId string, targetUrl string) bool {
 
 	dialers.Lock()
 	np := dialers.NetworkPolicy
+	fd := dialers.Fastdialer
 	excludedTargets := append([]string(nil), dialers.ExcludeTargets...)
 	dialers.Unlock()
 	if np == nil {
@@ -175,21 +267,89 @@ func IsHostAllowed(executionId string, targetUrl string) bool {
 	}
 
 	canonHost := CanonicalizeHost(host)
-
-	// Check explicit ExcludeTargets against raw, host, and canonical host
-	for _, excluded := range excludedTargets {
-		ex := CanonicalizeHost(strings.TrimSpace(excluded))
-		if ex != "" {
-			if strings.EqualFold(canonHost, ex) || strings.EqualFold(host, ex) || strings.EqualFold(rawTarget, ex) {
-				return false
-			}
-		}
+	if canonHost == "" {
+		return false
 	}
 
-	// The policy stores IPv4 prefixes. A mapped form such as ::ffff:203.0.113.10
-	// has to be judged as 203.0.113.10, or an allow-listed address is rejected.
-	if _, ok := np.ValidateHost(canonHost); !ok {
+	if _, err := netip.ParseAddr(canonHost); err == nil {
+		// The policy stores IPv4 prefixes. A mapped form such as ::ffff:203.0.113.10
+		// has to be judged as 203.0.113.10, or an allow-listed address is rejected.
+		return isIPAllowed(np, excludedTargets, rawTarget, host, canonHost, true)
+	}
+
+	trimmedHost := strings.TrimSuffix(canonHost, ".")
+	if trimmedHost == "" {
 		return false
+	}
+	asciiHost, err := idna.ToASCII(strings.ToLower(trimmedHost))
+	if err != nil {
+		asciiHost = ""
+	}
+	if isExcludedTarget(excludedTargets, rawTarget, host, canonHost, trimmedHost, asciiHost) {
+		return false
+	}
+	candidates := hostCandidates(canonHost, trimmedHost, asciiHost)
+	if matchesAnyRule(np.DenyRules, candidates) || (len(np.AllowRules) > 0 && !matchesAnyRule(np.AllowRules, candidates)) {
+		return false
+	}
+
+	// Evaluate localhost names directly against loopback addresses so outcomes
+	// do not depend on whether a custom resolver synthesizes RFC 6761 records.
+	lowerTrimmed := strings.ToLower(trimmedHost)
+	if lowerTrimmed == "localhost" || strings.HasSuffix(lowerTrimmed, ".localhost") {
+		v4OK := isIPAllowed(np, excludedTargets, "127.0.0.1", "127.0.0.1", "127.0.0.1", false)
+		v6OK := isIPAllowed(np, excludedTargets, "::1", "::1", "::1", false)
+		if resolveDNS {
+			return v4OK && v6OK
+		}
+		return v4OK || v6OK
+	}
+
+	anyAllowed := false
+	for _, c := range candidates {
+		if np.Validate(c) {
+			anyAllowed = true
+		} else if len(np.AllowRules) == 0 {
+			return false
+		}
+	}
+	if !anyAllowed {
+		return false
+	}
+	if !resolveDNS {
+		return true
+	}
+
+	lookupHost := asciiHost
+	if lookupHost == "" {
+		lookupHost = trimmedHost
+	}
+
+	var resolvedIPs []string
+	if fd != nil {
+		dnsData, err := fd.GetDNSData(lookupHost)
+		if err != nil || dnsData == nil {
+			return false
+		}
+		resolvedIPs = append(resolvedIPs, dnsData.A...)
+		resolvedIPs = append(resolvedIPs, dnsData.AAAA...)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupHost(ctx, lookupHost)
+		if err != nil {
+			return false
+		}
+		resolvedIPs = addrs
+	}
+	if len(resolvedIPs) == 0 {
+		return false
+	}
+
+	for _, ip := range resolvedIPs {
+		if !isIPAllowed(np, excludedTargets, ip, ip, CanonicalizeHost(ip), false) {
+			return false
+		}
 	}
 	return true
 }
