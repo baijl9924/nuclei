@@ -1,19 +1,24 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"strings"
 
+	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/protocolstate"
+	"github.com/projectdiscovery/nuclei/v3/pkg/types"
 	"github.com/projectdiscovery/rod"
 	"github.com/projectdiscovery/rod/lib/proto"
 )
 
 // routingRuleHandler handles proxy rule for actions related to request/response modification
 func (p *Page) routingRuleHandler(httpClient *http.Client) func(ctx *rod.Hijack) {
+	reqClient := p.pageHTTPClient(httpClient)
 	return func(ctx *rod.Hijack) {
 		req := ctx.Request.Req()
 		// go-rod discards url.Parse errors, so a URL that Chrome accepts but
@@ -26,6 +31,21 @@ func (p *Page) routingRuleHandler(httpClient *http.Client) func(ctx *rod.Hijack)
 			ctx.Response.Fail(proto.NetworkErrorReasonFailed)
 
 			return
+		}
+
+		var execID string
+		if opts := p.pageOptions(); opts != nil {
+			execID = opts.ExecutionId
+		}
+		pinnedIP, err := validateHeadlessRequestURL(req.Context(), execID, req.URL)
+		if err != nil {
+			gologger.Verbose().Msgf("headless: blocked %s request to %s: %s", req.Method, req.URL, err)
+			ctx.Response.Fail(proto.NetworkErrorReasonAccessDenied)
+			return
+		}
+		if pinnedIP != "" {
+			ctx.Request.SetContext(context.WithValue(req.Context(), fastdialer.IP, pinnedIP))
+			req = ctx.Request.Req()
 		}
 
 		// usually browsers don't use chunked transfer encoding, so we set the content-length nevertheless
@@ -56,25 +76,21 @@ func (p *Page) routingRuleHandler(httpClient *http.Client) func(ctx *rod.Hijack)
 			}
 		}
 
-		// each http request is performed via the native go http client
-		// we first inject the shared cookies
-		if !p.options.DisableCookie {
-			if cookies := p.ctx.CookieJar.Cookies(req.URL); len(cookies) > 0 {
-				httpClient.Jar.SetCookies(req.URL, cookies)
-			}
+		if reqClient == nil {
+			gologger.Verbose().Msgf("headless: http client not initialized for %s", req.URL)
+			ctx.Response.Fail(proto.NetworkErrorReasonFailed)
+			return
 		}
 
-		// perform the request
-		if err := ctx.LoadResponse(httpClient, true); err != nil {
+		// perform the request with the page-scoped client so cookies stay isolated
+		if err := ctx.LoadResponse(reqClient, true); err != nil {
 			gologger.Verbose().Msgf("headless: failed to load response for %s: %s", req.URL, err)
-		}
-
-		if !p.options.DisableCookie {
-			// retrieve the updated cookies from the native http client and inject them into the shared cookie jar
-			// keeps existing one if not present
-			if cookies := httpClient.Jar.Cookies(req.URL); len(cookies) > 0 {
-				p.ctx.CookieJar.SetCookies(req.URL, cookies)
+			reason := proto.NetworkErrorReasonFailed
+			if errors.Is(err, fastdialer.NoAddressAllowedError) || errors.Is(err, errHeadlessPolicyBlocked) {
+				reason = proto.NetworkErrorReasonAccessDenied
 			}
+			ctx.Response.Fail(reason)
+			return
 		}
 
 		for _, rule := range rules {
@@ -123,13 +139,39 @@ func (p *Page) routingRuleHandler(httpClient *http.Client) func(ctx *rod.Hijack)
 	}
 }
 
+func (p *Page) pageHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return nil
+	}
+	client := *base
+	client.Jar = nil
+	if p.options != nil && !p.options.DisableCookie && p.ctx != nil && p.ctx.CookieJar != nil {
+		client.Jar = p.ctx.CookieJar
+	}
+	return &client
+}
+
+func (p *Page) pageOptions() *types.Options {
+	if p.options != nil && p.options.Options != nil {
+		return p.options.Options
+	}
+	if p.instance != nil && p.instance.browser != nil {
+		return p.instance.browser.options
+	}
+	return nil
+}
+
 // routingRuleHandlerNative handles native proxy rule
 func (p *Page) routingRuleHandlerNative(e *proto.FetchRequestPaused) error {
 	// ValidateNFailRequest validates if Local file access is enabled
 	// and local network access is enables if not it will fail the request
 	// that don't match the rules
-	if err := protocolstate.ValidateNFailRequest(p.options.Options, p.page, e); err != nil {
+	if err := protocolstate.ValidateNFailRequest(p.pageOptions(), p.page, e); err != nil {
 		return err
+	}
+	// Continue request-stage and transport-error pauses without recording status-0 history.
+	if e.ResponseStatusCode == nil {
+		return FetchContinueRequest(p.page, e)
 	}
 	body, _ := FetchGetResponseBody(p.page, e)
 	headers := make(map[string][]string)

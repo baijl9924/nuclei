@@ -148,10 +148,12 @@ func (i *Instance) Run(ctx *contextargs.Context, actions []*Action, payloads map
 		go hijackRouter.Run()
 	} else {
 		hijackRouter := NewHijack(page)
-		hijackRouter.SetPattern(&proto.FetchRequestPattern{
-			URLPattern:   "*",
-			RequestStage: proto.FetchRequestStageResponse,
-		})
+		hijackRouter.enable = &proto.FetchEnable{
+			Patterns: []*proto.FetchRequestPattern{
+				{URLPattern: "*", RequestStage: proto.FetchRequestStageRequest},
+				{URLPattern: "*", RequestStage: proto.FetchRequestStageResponse},
+			},
+		}
 		createdPage.hijackNative = hijackRouter
 		hijackRouterHandler := hijackRouter.Start(createdPage.routingRuleHandlerNative)
 		go func() {

@@ -30,7 +30,8 @@ type Browser struct {
 
 	// use getHTTPClient to get the http client
 	httpClient     *http.Client
-	httpClientOnce *sync.Once
+	httpClientErr  error
+	httpClientOnce sync.Once
 
 	// use getScreenshotDir to get the screenshot directory
 	screenshotDir     string
@@ -117,7 +118,6 @@ func New(options *types.Options) (*Browser, error) {
 		defaultHeaders: defaultHeaders,
 		engine:         browser,
 		options:        options,
-		httpClientOnce: &sync.Once{},
 		launcher:       chromeLauncher,
 		proxy:          proxyServer,
 	}
@@ -234,11 +234,10 @@ func (b *Browser) applyDefaultHeaders(p *rod.Page) error {
 }
 
 func (b *Browser) getHTTPClient() (*http.Client, error) {
-	var err error
 	b.httpClientOnce.Do(func() {
-		b.httpClient, err = newHttpClient(b.options)
+		b.httpClient, b.httpClientErr = newHttpClient(b.options)
 	})
-	return b.httpClient, err
+	return b.httpClient, b.httpClientErr
 }
 
 // getScreenshotDir returns the directory that holds the screenshots of
