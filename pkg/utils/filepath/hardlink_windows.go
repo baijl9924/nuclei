@@ -7,9 +7,12 @@ import (
 	"syscall"
 )
 
-// fileFlagOpenReparsePoint opens the reparse point itself instead of following
-// it, so a symlinked path is not silently resolved while inspecting link count.
-// It is not exported by the syscall package, so it is defined locally.
+// fileFlagOpenReparsePoint opens the target object itself instead of following
+// a reparse point. IsHardLinkedRegularFile resolves symlinks via
+// filepath.EvalSymlinks before calling hardLinkCount, so this flag ensures
+// CreateFile inspects the resolved target rather than following a reparse point
+// introduced after resolution. It is not exported by syscall, so it is defined
+// locally.
 const fileFlagOpenReparsePoint = 0x00200000
 
 // hardLinkCount returns the number of hard links to the file at path using the
@@ -28,7 +31,7 @@ func hardLinkCount(path string, _ os.FileInfo) (uint64, bool) {
 
 	// open with metadata-only access; FILE_FLAG_BACKUP_SEMANTICS lets the open
 	// succeed regardless of the object type and OPEN_REPARSE_POINT avoids
-	// following a symlink to its target.
+	// following an unexpected reparse point after caller symlink resolution.
 	handle, err := syscall.CreateFile(
 		pathPtr,
 		0,

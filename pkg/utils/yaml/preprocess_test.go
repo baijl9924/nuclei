@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -130,6 +131,29 @@ func TestPreProcessRejectsHardLinkedInclude(t *testing.T) {
 	require.NotPanics(t, func() {
 		_, err = PreProcess([]byte(fmt.Sprintf("# !include:%s\nid: root\n", linkedPath)), filepath.Join(dir, "root.yaml"))
 	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "hard link")
+}
+
+func TestPreProcessRejectsSymlinkToHardLinkedInclude(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation is not reliable on all Windows runners")
+	}
+	restoreSandboxState(t)
+
+	dir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("secret: leaked"), 0o600))
+
+	linkedPath := filepath.Join(dir, "linked.yaml")
+	if err := os.Link(outsideFile, linkedPath); err != nil {
+		t.Skipf("hard links not supported on this platform/filesystem: %v", err)
+	}
+	symlinkPath := filepath.Join(dir, "sym-linked.yaml")
+	require.NoError(t, os.Symlink(linkedPath, symlinkPath))
+
+	_, err := PreProcess([]byte(fmt.Sprintf("# !include:%s\nid: root\n", symlinkPath)), filepath.Join(dir, "root.yaml"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "hard link")
 }
