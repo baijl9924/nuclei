@@ -67,7 +67,14 @@ func Cluster(list []*Template) [][]*Template {
 		// Info placeholders are filled from the event a finding came from, and a
 		// cluster shares one event that already holds the first template's variables
 		// and extracted values, so a template with them runs on its own.
-		if template.Flow != "" || template.Options.IsMultiProtocol || template.Info.HasPlaceholders() {
+		// Templates with variables, constants, self-contained requests, or request
+		// signatures also run on their own because a cluster executes only its first
+		// member's request and template-level options.
+		hasVars := template.Variables.Len() > 0 || (template.Options != nil && template.Options.Variables.Len() > 0)
+		hasConstants := len(template.Constants) > 0 || (template.Options != nil && len(template.Options.Constants) > 0)
+		if template.Flow != "" || template.SelfContained || template.UsesRequestSignature() ||
+			(template.Options != nil && template.Options.IsMultiProtocol) ||
+			template.Info.HasPlaceholders() || hasVars || hasConstants {
 			final = append(final, []*Template{template})
 			continue
 		}
@@ -153,7 +160,8 @@ func ClusterTemplates(templatesList []*Template, options *protocols.ExecutorOpti
 	clusters := Cluster(templatesList)
 	for _, cluster := range clusters {
 		if len(cluster) > 1 {
-			executerOpts := options
+			// Shallow copy isolates per-cluster TemplateID without mutating caller options.
+			executerOpts := *options
 			clusterID := fmt.Sprintf("cluster-%s", ClusterID(cluster))
 
 			// Collect all template IDs in this cluster
@@ -164,16 +172,22 @@ func ClusterTemplates(templatesList []*Template, options *protocols.ExecutorOpti
 			clusterMappings[clusterID] = clusterTemplateIDs
 
 			for _, req := range cluster[0].RequestsDNS {
-				req.Options().TemplateID = clusterID
+				if reqOpts := req.Options(); reqOpts != nil && reqOpts != options {
+					reqOpts.TemplateID = clusterID
+				}
 			}
 			for _, req := range cluster[0].RequestsHTTP {
-				req.Options().TemplateID = clusterID
+				if reqOpts := req.Options(); reqOpts != nil && reqOpts != options {
+					reqOpts.TemplateID = clusterID
+				}
 			}
 			for _, req := range cluster[0].RequestsSSL {
-				req.Options().TemplateID = clusterID
+				if reqOpts := req.Options(); reqOpts != nil && reqOpts != options {
+					reqOpts.TemplateID = clusterID
+				}
 			}
 			executerOpts.TemplateID = clusterID
-			executer := NewClusterExecuter(cluster, executerOpts)
+			executer := NewClusterExecuter(cluster, &executerOpts)
 			finalTemplatesList = append(finalTemplatesList, &Template{
 				ID:            clusterID,
 				RequestsDNS:   cluster[0].RequestsDNS,
@@ -363,7 +377,7 @@ func (e *ClusterExecuter) Execute(ctx *scan.ScanContext) (bool, error) {
 
 	inputItem := ctx.Input.Clone()
 	if e.options.InputHelper != nil && ctx.Input.MetaInput.Input != "" {
-		if inputItem.MetaInput.Input = e.options.InputHelper.TransformPinned(ctx.Input.MetaInput.Input, ctx.Input.MetaInput.CustomIP, e.templateType); ctx.Input.MetaInput.Input == "" {
+		if inputItem.MetaInput.Input = e.options.InputHelper.TransformPinned(ctx.Input.MetaInput.Input, ctx.Input.MetaInput.CustomIP, e.templateType); inputItem.MetaInput.Input == "" {
 			return false, nil
 		}
 	}
@@ -460,7 +474,7 @@ func (e *ClusterExecuter) ExecuteWithResults(ctx *scan.ScanContext) ([]*output.R
 
 	inputItem := ctx.Input.Clone()
 	if e.options.InputHelper != nil && ctx.Input.MetaInput.Input != "" {
-		if inputItem.MetaInput.Input = e.options.InputHelper.TransformPinned(ctx.Input.MetaInput.Input, ctx.Input.MetaInput.CustomIP, e.templateType); ctx.Input.MetaInput.Input == "" {
+		if inputItem.MetaInput.Input = e.options.InputHelper.TransformPinned(ctx.Input.MetaInput.Input, ctx.Input.MetaInput.CustomIP, e.templateType); inputItem.MetaInput.Input == "" {
 			return nil, nil
 		}
 	}
