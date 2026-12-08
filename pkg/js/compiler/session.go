@@ -44,6 +44,11 @@ type sessionConfig struct {
 	onAbandon            func(error)
 }
 
+type savedGlobal struct {
+	existed bool
+	value   goja.Value
+}
+
 // session encapsulates the execution of a single JavaScript program, managing
 // its lifecycle, including preparation, execution, and cleanup.
 type session struct {
@@ -52,6 +57,10 @@ type session struct {
 	resultChan chan gojaRunResult
 	state      sessionState
 
+	// savedGlobals restores pre-existing own globals before finalizeResult (e.g.
+	// to_json for stringify) and for benign executeWithRuntime reuse; production
+	// paths discard executed VMs in pool.go rather than reusing untrusted runtimes.
+	savedGlobals   map[string]savedGlobal
 	commonPrepared bool
 	commonCleaned  bool
 	pathPrepared   bool
@@ -132,9 +141,51 @@ func (s *session) prepareCommon() {
 	s.commonPrepared = true
 
 	s.config.runtime.ClearInterrupt()
-	_ = s.config.runtime.Set("template", s.config.args.TemplateCtx)
+	globalObj := s.config.runtime.GlobalObject()
+	var ownProps map[string]struct{}
+	loadOwnProps := func() bool {
+		if ownProps != nil {
+			return true
+		}
+		var ownNames []string
+		if ex := s.config.runtime.Try(func() {
+			ownNames = globalObj.GetOwnPropertyNames()
+		}); ex != nil {
+			return false
+		}
+		ownProps = make(map[string]struct{}, len(ownNames))
+		for _, prop := range ownNames {
+			ownProps[prop] = struct{}{}
+		}
+		return true
+	}
+
+	s.savedGlobals = make(map[string]savedGlobal, 1+len(s.config.args.Args))
+	saveAndSet := func(name string, val any) {
+		if _, alreadySaved := s.savedGlobals[name]; !alreadySaved {
+			// Probe Get first so normal args avoid GetOwnPropertyNames(), which would
+			// materialize all lazy ECMAScript built-ins on goja's global object.
+			var prev goja.Value
+			if ex := s.config.runtime.Try(func() {
+				prev = globalObj.Get(name)
+			}); ex != nil {
+				return
+			}
+			if prev == nil {
+				s.savedGlobals[name] = savedGlobal{existed: false}
+			} else if !loadOwnProps() {
+				return
+			} else if _, existed := ownProps[name]; existed {
+				s.savedGlobals[name] = savedGlobal{existed: true, value: prev}
+			} else {
+				s.savedGlobals[name] = savedGlobal{existed: false}
+			}
+		}
+		_ = s.config.runtime.Set(name, val)
+	}
+	saveAndSet("template", s.config.args.TemplateCtx)
 	for k, v := range s.config.args.Args {
-		_ = s.config.runtime.Set(k, v)
+		saveAndSet(k, v)
 	}
 
 	executionCtx := s.config.ctx
@@ -215,10 +266,19 @@ func (s *session) cleanupCommon() {
 	}
 	s.commonCleaned = true
 
-	_ = s.config.runtime.GlobalObject().Delete("template")
-	for k := range s.config.args.Args {
-		_ = s.config.runtime.GlobalObject().Delete(k)
+	globalObj := s.config.runtime.GlobalObject()
+	for k, saved := range s.savedGlobals {
+		if saved.existed {
+			// Use DefineDataProperty instead of Set so cleanup never invokes
+			// script-installed setters (preventing hangs and *goja.InterruptedError panics).
+			if err := globalObj.DefineDataProperty(k, saved.value, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_NOT_SET); err != nil {
+				_ = globalObj.DefineDataProperty(k, saved.value, goja.FLAG_NOT_SET, goja.FLAG_NOT_SET, goja.FLAG_NOT_SET)
+			}
+		} else {
+			_ = globalObj.Delete(k)
+		}
 	}
+	s.savedGlobals = nil
 	if s.config.opts.Cleanup != nil {
 		s.config.opts.Cleanup(s.config.runtime)
 	}
