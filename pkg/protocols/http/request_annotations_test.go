@@ -23,6 +23,7 @@ import (
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/contextargs"
 	commoninteractsh "github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/interactsh"
+	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/protocolstate"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/http/httpclientpool"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
@@ -391,4 +392,64 @@ func TestRequestParseAnnotationsHostUppercaseScheme(t *testing.T) {
 		require.True(t, modified)
 		require.Equal(t, "github.com", httpReq.URL.Host, "annotation %q must strip its scheme however it is cased", annotation)
 	}
+}
+
+func TestTLSSNIAnnotationBypassesSharedCacheAndKeepAlive(t *testing.T) {
+	var mu sync.Mutex
+	var seenSNIs []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.TLS != nil {
+			seenSNIs = append(seenSNIs, r.TLS.ServerName)
+		}
+		mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	options := testutils.DefaultOptions.Copy()
+	options.ExecutionId = fmt.Sprintf("test-sni-shared-%d", time.Now().UnixNano())
+	options.Logger = &gologger.Logger{}
+	testutils.Init(options)
+	t.Cleanup(func() { protocolstate.Close(options.ExecutionId) })
+
+	runReqs := func(tplID string, rawReqs ...string) {
+		t.Helper()
+		execOpts := testutils.NewMockExecuterOptions(options, &testutils.TemplateInfo{
+			ID:   tplID,
+			Info: model.Info{SeverityHolder: severity.Holder{Severity: severity.Info}, Name: tplID},
+		})
+		req := &Request{ID: tplID, Raw: rawReqs}
+		require.NoError(t, req.Compile(execOpts))
+		err := req.ExecuteWithResults(
+			contextargs.NewWithInput(context.Background(), srv.URL),
+			make(output.InternalEvent),
+			make(output.InternalEvent),
+			func(*output.InternalWrappedEvent) {},
+		)
+		require.NoError(t, err)
+	}
+
+	// First template sends plain HTTPS GET, populating both sharedResponses and keep-alive TLS pool.
+	runReqs("tpl-plain", "GET / HTTP/1.1\nHost: {{Hostname}}\n\n")
+	// Second template sends identical HTTP request with @tls-sni override: must perform a fresh TLS handshake.
+	runReqs("tpl-sni", "@tls-sni: custom-vhost.test\nGET / HTTP/1.1\nHost: {{Hostname}}\n\n")
+	// Single multi-request template mixing plain -> @tls-sni + @timeout -> plain: proves
+	// per-request SNI handshake isolation without leaking custom SNI back to plain requests.
+	runReqs("tpl-mixed",
+		"GET /step1 HTTP/1.1\nHost: {{Hostname}}\n\n",
+		"@tls-sni: step2-vhost.test\n@timeout: 5s\nGET /step2 HTTP/1.1\nHost: {{Hostname}}\n\n",
+		"GET /step3 HTTP/1.1\nHost: {{Hostname}}\n\n",
+	)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, seenSNIs, 5, "all distinct plain and @tls-sni requests must reach the server")
+	require.Equal(t, "custom-vhost.test", seenSNIs[1])
+	require.Equal(t, "step2-vhost.test", seenSNIs[3])
+	require.NotEqual(t, "step2-vhost.test", seenSNIs[4], "subsequent plain request must not reuse custom-SNI connection")
+
+	// AnalyzeConnectionReuse must mark @tls-sni requests ReuseUnsafe, while ignoring body text.
+	require.Equal(t, ReuseUnsafe, (&Request{Raw: []string{"GET /a HTTP/1.1\nHost: {{Hostname}}\n\n", "@tls-sni: vhost.test\nGET /b HTTP/1.1\nHost: {{Hostname}}\n\n"}}).AnalyzeConnectionReuse(false))
+	require.Equal(t, ReuseSafe, (&Request{Raw: []string{"GET / HTTP/1.1\nHost: {{Hostname}}\n\n@tls-sni: body-text"}}).AnalyzeConnectionReuse(false))
 }

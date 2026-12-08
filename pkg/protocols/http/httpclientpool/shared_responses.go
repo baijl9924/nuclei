@@ -7,10 +7,13 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/contextargs"
 	"github.com/projectdiscovery/nuclei/v3/pkg/protocols/common/protocolstate"
 	"github.com/projectdiscovery/nuclei/v3/pkg/types"
 	"github.com/projectdiscovery/useragent"
@@ -269,8 +272,29 @@ var randomUserAgents = sync.OnceValue(func() map[string]struct{} {
 	return values
 })
 
+// dialIPOverride returns the canonical IP override governing req's dial, if any.
+// fastdialer.IP takes precedence over per-host ResolveOverride (see fastdialer/context.go).
+// Callers must pin per-host IPs via contextargs.WithCustomIP so both fastdialer
+// and sharedResponses observe the same override.
+func dialIPOverride(req *http.Request) string {
+	ctx := req.Context()
+	ip, _ := ctx.Value(fastdialer.IP).(string)
+	if ip == "" && req.URL != nil {
+		ip = contextargs.ResolveOverride(ctx, req.URL.Hostname())
+	}
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(ip); err == nil {
+		return addr.Unmap().String()
+	}
+	return ip
+}
+
 // sharedRequestKey is the request as the server receives it, apart from the
-// order of headers and a picked User-Agent.
+// order of headers and a picked User-Agent. Dial IP and TLS SNI overrides are
+// included so pinned-IP scans and @tls-sni probes never reuse each other's responses.
 func sharedRequestKey(req *http.Request) string {
 	var key strings.Builder
 	key.WriteString(req.Method)
@@ -278,6 +302,16 @@ func sharedRequestKey(req *http.Request) string {
 	key.WriteString(req.URL.String())
 	key.WriteByte('\n')
 	key.WriteString(req.Host)
+	if ip := dialIPOverride(req); ip != "" {
+		key.WriteString("\x00ip=")
+		key.WriteString(ip)
+	}
+	if sni, _ := req.Context().Value(fastdialer.SniName).(string); sni != "" {
+		if normSNI := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sni)), "."); normSNI != "" {
+			key.WriteString("\x00sni=")
+			key.WriteString(normSNI)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(req.Header)) {
 		values := req.Header[name]
 		if _, picked := randomUserAgents()[req.Header.Get("User-Agent")]; name == "User-Agent" && len(values) == 1 && picked {

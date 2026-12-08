@@ -71,6 +71,12 @@ func hasTimeoutAnnotation(rawRequest string) bool {
 	return reTimeoutAnnotation.MatchString(annotations)
 }
 
+// hasSniAnnotation reports whether rawRequest has a @tls-sni annotation.
+func hasSniAnnotation(rawRequest string) bool {
+	annotations, _ := raw.SplitAnnotations(rawRequest)
+	return reSniAnnotation.MatchString(annotations)
+}
+
 type annotationOverrides struct {
 	request *retryablehttp.Request
 	// timeout bounds the request once it is sent, and timeoutCause is the

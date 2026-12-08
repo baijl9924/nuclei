@@ -811,9 +811,12 @@ func (r *Request) AnalyzeConnectionReuse(forceHTTP2 bool) ConnectionReusePolicy 
 		return ReuseUnsafe
 	}
 
-	// Priority 1: Check for explicit "Connection: close" header in raw requests
+	// Priority 1: Check for explicit "Connection: close" header or @tls-sni
+	// annotation in raw requests. @tls-sni overrides the TLS handshake SNI, so
+	// reusing an idle pooled connection (or returning one to the shared pool)
+	// would skip the custom SNI handshake or leak it to another template.
 	for _, raw := range r.Raw {
-		if hasConnectionCloseHeader(raw) {
+		if hasConnectionCloseHeader(raw) || hasSniAnnotation(raw) {
 			return ReuseUnsafe
 		}
 	}

@@ -22,6 +22,7 @@ import (
 	"go.uber.org/multierr"
 	"moul.io/http2curl"
 
+	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/nuclei/v3/pkg/fuzz/analyzers"
 	"github.com/projectdiscovery/nuclei/v3/pkg/fuzz/component"
@@ -1567,6 +1568,15 @@ func (request *Request) executeRequest(input *contextargs.Context, generatedRequ
 					connConfig = connConfig.Clone()
 				}
 				connConfig.ResponseHeaderTimeout = updatedTimeout.Timeout
+			}
+			if sni, _ := generatedRequest.request.Context().Value(fastdialer.SniName).(string); sni != "" {
+				if connConfig == request.connConfiguration {
+					connConfig = connConfig.Clone()
+				}
+				if connConfig.Connection == nil {
+					connConfig.Connection = &httpclientpool.ConnectionConfiguration{}
+				}
+				connConfig.Connection.DisableKeepAlive = true
 			}
 
 			// a pinned target gets its own client, so a keep-alive connection
