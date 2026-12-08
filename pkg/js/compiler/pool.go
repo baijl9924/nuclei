@@ -179,9 +179,12 @@ func executeWithPoolingProgram(ctx context.Context, p *goja.Program, args *Execu
 			// and return it as result
 			return runtime.ToValue(buff.String()), nil
 		},
-		returnRuntime: func(runtime *goja.Runtime) {
-			gojapool.Put(runtime)
-		},
+		// Do not return an executed runtime to gojapool: template JS runs in
+		// non-strict mode and can mutate undeclared globals, built-in
+		// prototypes, or cached require modules in ways that cannot be
+		// exhaustively undone (matching flow/vm.go #7986). pooljsc still
+		// bounds concurrency to PoolingJsVmConcurrency, and gojapool.Get
+		// lazily creates a fresh runtime for the next execution.
 		releaseSlot:          pooljsc.Done,
 		releaseAbandonedSlot: pooljsc.Done,
 		onAbandon: func(err error) {

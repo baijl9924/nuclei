@@ -44,6 +44,11 @@ type sessionConfig struct {
 	onAbandon            func(error)
 }
 
+type savedGlobal struct {
+	existed bool
+	value   goja.Value
+}
+
 // session encapsulates the execution of a single JavaScript program, managing
 // its lifecycle, including preparation, execution, and cleanup.
 type session struct {
@@ -52,6 +57,7 @@ type session struct {
 	resultChan chan gojaRunResult
 	state      sessionState
 
+	savedGlobals   map[string]savedGlobal
 	commonPrepared bool
 	commonCleaned  bool
 	pathPrepared   bool
@@ -132,9 +138,26 @@ func (s *session) prepareCommon() {
 	s.commonPrepared = true
 
 	s.config.runtime.ClearInterrupt()
-	_ = s.config.runtime.Set("template", s.config.args.TemplateCtx)
+	globalObj := s.config.runtime.GlobalObject()
+	ownNames := globalObj.GetOwnPropertyNames()
+	ownProps := make(map[string]struct{}, len(ownNames))
+	for _, name := range ownNames {
+		ownProps[name] = struct{}{}
+	}
+	s.savedGlobals = make(map[string]savedGlobal, 1+len(s.config.args.Args))
+	saveAndSet := func(name string, val any) {
+		if _, alreadySaved := s.savedGlobals[name]; !alreadySaved {
+			if _, existed := ownProps[name]; existed {
+				s.savedGlobals[name] = savedGlobal{existed: true, value: globalObj.Get(name)}
+			} else {
+				s.savedGlobals[name] = savedGlobal{existed: false}
+			}
+		}
+		_ = s.config.runtime.Set(name, val)
+	}
+	saveAndSet("template", s.config.args.TemplateCtx)
 	for k, v := range s.config.args.Args {
-		_ = s.config.runtime.Set(k, v)
+		saveAndSet(k, v)
 	}
 
 	executionCtx := s.config.ctx
@@ -215,10 +238,15 @@ func (s *session) cleanupCommon() {
 	}
 	s.commonCleaned = true
 
-	_ = s.config.runtime.GlobalObject().Delete("template")
-	for k := range s.config.args.Args {
-		_ = s.config.runtime.GlobalObject().Delete(k)
+	globalObj := s.config.runtime.GlobalObject()
+	for k, saved := range s.savedGlobals {
+		if saved.existed {
+			_ = globalObj.Set(k, saved.value)
+		} else {
+			_ = globalObj.Delete(k)
+		}
 	}
+	s.savedGlobals = nil
 	if s.config.opts.Cleanup != nil {
 		s.config.opts.Cleanup(s.config.runtime)
 	}
